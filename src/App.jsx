@@ -38,7 +38,7 @@ const [newTo, setNewTo] = useState("");
   const book = () => {
     if (!selected || !seat) return alert("Please select a journey and seat first.");
     if (!user.trim() || !email.trim()) return alert("Enter passenger name and email.");
-    const validEmail = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email);
+    const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
     if (!validEmail) return alert("Please enter a valid email address.");
     setBookings([...bookings, {
       ...selected,
