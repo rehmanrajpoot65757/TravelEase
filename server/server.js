@@ -61,6 +61,40 @@ app.use(errorHandler);
 // Database connection and server start
 const PORT = process.env.PORT || 5000;
 
+function sanitizeStartupError(error) {
+  let message = typeof error?.message === "string" ? error.message : "Unknown startup error";
+  const sensitiveValues = new Set([process.env.MONGO_URI, process.env.JWT_SECRET].filter(Boolean));
+
+  if (process.env.MONGO_URI) {
+    try {
+      const parsedUri = new URL(process.env.MONGO_URI);
+      [parsedUri.hostname, parsedUri.username, parsedUri.password].forEach((value) => {
+        if (value) sensitiveValues.add(decodeURIComponent(value));
+      });
+    } catch {
+      // The raw configured URI is still redacted below, including when malformed.
+    }
+  }
+
+  for (const value of [...sensitiveValues].sort((left, right) => right.length - left.length)) {
+    message = message.split(value).join("[REDACTED]");
+  }
+  message = message
+    .replace(/mongodb(?:\+srv)?:\/\/[^\s"'<>]+/gi, "[REDACTED_MONGODB_URI]")
+    .replace(/\b(password|passwd|pwd|secret|token|api[_-]?key|username|user)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1=[REDACTED]")
+    .replace(/[\r\n\t]+/g, " ")
+    .slice(0, 1200);
+
+  const name = typeof error?.name === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(error.name)
+    ? error.name
+    : "Error";
+  const code = typeof error?.code === "string" || typeof error?.code === "number"
+    ? String(error.code).replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 80)
+    : undefined;
+
+  return { name, ...(code ? { code } : {}), message };
+}
+
 async function startServer() {
   if (!process.env.MONGO_URI) throw new Error("MONGO_URI is required");
   if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
@@ -126,7 +160,7 @@ io.on("connection", (socket) => {
 
 if (require.main === module) {
   startServer().catch((error) => {
-    console.error("Server startup failed. Check required configuration and database connectivity.");
+    console.error("Server startup failed:", sanitizeStartupError(error));
     process.exit(1);
   });
 }
