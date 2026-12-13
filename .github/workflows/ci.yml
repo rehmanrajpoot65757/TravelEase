@@ -1,0 +1,62 @@
+name: TravelEase CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Install backend dependencies
+        run: npm ci --prefix server
+
+      - name: Start test MongoDB replica set
+        run: docker run --detach --name travelease-ci-mongo --publish 27017:27017 mongo:8.0 mongod --bind_ip_all --replSet rs0
+
+      - name: Initialize test MongoDB replica set
+        shell: bash
+        run: |
+          for attempt in {1..30}; do
+            if docker exec travelease-ci-mongo mongosh --quiet --eval 'db.adminCommand("ping").ok' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec travelease-ci-mongo mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})'
+          for attempt in {1..30}; do
+            if docker exec travelease-ci-mongo mongosh --quiet --eval 'try { quit(rs.status().myState === 1 ? 0 : 1); } catch (_) { quit(1); }' >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "MongoDB replica set did not become primary" >&2
+          exit 1
+
+      - name: Test backend
+        run: npm test --prefix server
+        env:
+          TEST_MONGO_URI: mongodb://127.0.0.1:27017/travelease_test?replicaSet=rs0
