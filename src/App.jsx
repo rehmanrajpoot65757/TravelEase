@@ -433,7 +433,11 @@ export default function App() {
     (!date || String(journey.departureDateTime || "").slice(0, 10) === date)
   ), [journeys, transport, from, to, date]);
 
-  async function searchJourneys(type = transport, origin = from, destination = to) {
+  const commonDestination = transport === "Bus" ? "Islamabad" : "Karachi";
+  const commonRouteAlreadySelected = from.trim().toLowerCase() === "lahore" &&
+    to.trim().toLowerCase() === commonDestination.toLowerCase();
+
+  async function searchJourneys(type = transport, origin = from, destination = to, travelDate = date) {
     if (!origin.trim() || !destination.trim()) {
       setError("Please enter both departure and destination cities.");
       return;
@@ -442,12 +446,13 @@ export default function App() {
     setError("");
     try {
       const query = new URLSearchParams({ transportType: type, origin, destination, status: "scheduled", limit: "100" });
-      if (date) query.set("travelDate", date);
+      if (travelDate) query.set("travelDate", travelDate);
       const rows = await api.get(`/journeys?${query.toString()}`);
       setJourneys(rows.map(journeyFromApi));
       setTransport(type);
       setFrom(origin);
       setTo(destination);
+      setDate(travelDate);
       go("Search Results");
     } catch (requestError) {
       setRequestError(requestError);
@@ -755,7 +760,7 @@ export default function App() {
       {page === "Search Results" && <main className="innerPage">
         <span className="sectionTag">YOUR JOURNEY</span><h1>Available journeys</h1><p className="muted">{transport} travel · {from} to {to}{date ? ` · ${date}` : ""}</p>
         <div className="transportTabs">{["Bus", "Train", "Flight"].map((item) => <button key={item} type="button" aria-pressed={transport === item} className={transport === item ? "tab active" : "tab"} onClick={() => searchJourneys(item)}>{item}</button>)}</div>
-        {results.length ? results.map((journey) => <JourneyCard key={journey.id} journey={journey} onSelect={(item) => { setSelected(item); setPassengers(1); go("Journey Details"); }} />) : <div className="empty"><h3>No journeys found</h3><p>Try another route, date, or transport type.</p><button className="signup" onClick={() => searchJourneys(transport, "Lahore", transport === "Bus" ? "Islamabad" : "Karachi")}>Search a common route</button></div>}
+        {results.length ? results.map((journey) => <JourneyCard key={journey.id} journey={journey} onSelect={(item) => { setSelected(item); setPassengers(1); go("Journey Details"); }} />) : <div className="empty"><h3>No journeys found</h3><p>No journeys are currently available for this search. Try another route or check back later.</p>{date ? <button className="signup" onClick={() => searchJourneys(transport, from, to, "")}>Search without travel date</button> : !commonRouteAlreadySelected && <button className="signup" onClick={() => searchJourneys(transport, "Lahore", commonDestination, "")}>Search a common route</button>}</div>}
       </main>}
 
       {page === "Journey Details" && selected && <main className="innerPage">
