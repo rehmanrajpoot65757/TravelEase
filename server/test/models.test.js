@@ -86,3 +86,20 @@ test("user JSON serialization never includes password or token version", () => {
   assert.equal(Object.hasOwn(serialized, "password"), false);
   assert.equal(Object.hasOwn(serialized, "tokenVersion"), false);
 });
+
+test("user roles default to customer and reject unsupported privileges", async () => {
+  const customer = new User({ fullName: "Customer", email: "customer@example.test", password: "hashed-value" });
+  assert.equal(customer.role, "customer");
+  await assert.doesNotReject(customer.validate());
+
+  for (const role of ["operator", "admin"]) {
+    const user = new User({ fullName: "Role User", email: `${role}@example.test`, password: "hashed-value", role });
+    await assert.doesNotReject(user.validate());
+  }
+
+  const invalid = new User({ fullName: "Invalid Role", email: "invalid-role@example.test", password: "hashed-value", role: "superadmin" });
+  await assert.rejects(invalid.validate(), (error) => {
+    assert.ok(error.errors.role);
+    return true;
+  });
+});

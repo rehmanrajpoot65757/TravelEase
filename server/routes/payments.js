@@ -1,4 +1,5 @@
 const express = require("express");
+const crypto = require("crypto");
 const mongoose = require("mongoose");
 const Payment = require("../models/Payment");
 const Booking = require("../models/Booking");
@@ -64,6 +65,37 @@ router.post("/sandbox", authorize("customer"), async (req, res, next) => {
       return res.status(400).json({ message: "testOutcome must be approved or declined" });
     }
 
+    const idempotencyKey = req.get("Idempotency-Key");
+    if (typeof idempotencyKey !== "string" || idempotencyKey.length < 8 || idempotencyKey.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(idempotencyKey)) {
+      return res.status(400).json({ message: "Idempotency-Key must contain 8 to 128 letters, numbers, dots, underscores, colons or hyphens" });
+    }
+    const idempotencyFingerprint = crypto.createHash("sha256")
+      .update(JSON.stringify([String(bookingId), paymentMethod, testOutcome]))
+      .digest("hex");
+    const replayExisting = async () => {
+      const previousPayment = await Payment.findOne({ customer: req.user._id, idempotencyKey })
+        .select("+idempotencyFingerprint");
+      if (!previousPayment) return false;
+      if (previousPayment.idempotencyFingerprint !== idempotencyFingerprint) {
+        res.status(409).json({ message: "This Idempotency-Key was already used for a different payment request" });
+        return true;
+      }
+      const currentBooking = await Booking.findOne({ _id: bookingId, customer: req.user._id });
+      if (!currentBooking) {
+        res.status(404).json({ message: "Booking not found" });
+        return true;
+      }
+      res.status(200).json({
+        message: "Sandbox payment request replayed",
+        sandbox: true,
+        replayed: true,
+        payment: previousPayment,
+        booking: currentBooking
+      });
+      return true;
+    };
+    if (await replayExisting()) return;
+
     let booking;
     let payment;
     let journey;
@@ -92,7 +124,9 @@ router.post("/sandbox", authorize("customer"), async (req, res, next) => {
         customer: req.user._id,
         amount: booking.totalPrice,
         paymentMethod,
-        status: paymentStatus
+        status: paymentStatus,
+        idempotencyKey,
+        idempotencyFingerprint
       }], { session });
       booking.paymentStatus = paymentStatus;
       await booking.save({ session, validateModifiedOnly: true });
@@ -107,6 +141,35 @@ router.post("/sandbox", authorize("customer"), async (req, res, next) => {
       booking
     });
   } catch (error) {
+    if (req.get("Idempotency-Key")) {
+      try {
+        // A concurrent request with the same key may have committed first.
+        // Replay it before returning any transaction or duplicate-index error.
+        const key = req.get("Idempotency-Key");
+        const previousPayment = await Payment.findOne({ customer: req.user._id, idempotencyKey: key })
+          .select("+idempotencyFingerprint");
+        if (previousPayment) {
+          const { bookingId, paymentMethod, testOutcome } = req.body || {};
+          const fingerprint = crypto.createHash("sha256")
+            .update(JSON.stringify([String(bookingId), paymentMethod, testOutcome]))
+            .digest("hex");
+          if (previousPayment.idempotencyFingerprint !== fingerprint) {
+            return res.status(409).json({ message: "This Idempotency-Key was already used for a different payment request" });
+          }
+          const currentBooking = await Booking.findOne({ _id: bookingId, customer: req.user._id });
+          if (!currentBooking) return res.status(404).json({ message: "Booking not found" });
+          return res.status(200).json({
+            message: "Sandbox payment request replayed",
+            sandbox: true,
+            replayed: true,
+            payment: previousPayment,
+            booking: currentBooking
+          });
+        }
+      } catch (lookupError) {
+        return next(lookupError);
+      }
+    }
     next(error);
   } finally {
     if (session) await session.endSession();

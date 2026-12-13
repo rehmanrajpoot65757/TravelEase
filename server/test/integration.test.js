@@ -4,9 +4,35 @@ const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
+const { io: createSocketClient } = require("socket.io-client");
 
 const testMongoUri = process.env.TEST_MONGO_URI;
-const databaseName = testMongoUri ? new URL(testMongoUri).pathname.replace(/^\//, "") : "";
+
+function assertSafeTestMongoUri(uri) {
+  let parsed;
+  try {
+    parsed = new URL(uri);
+  } catch {
+    throw new Error("TEST_MONGO_URI must target the approved local travelease_test database");
+  }
+
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const port = parsed.port || "27017";
+  const approvedHosts = new Set(["localhost", "127.0.0.1", "::1"]);
+  const approvedPorts = new Set(["27017", "63841"]);
+  const databaseName = parsed.pathname.replace(/^\//, "");
+
+  if (
+    parsed.protocol !== "mongodb:" ||
+    !approvedHosts.has(hostname) ||
+    !approvedPorts.has(port) ||
+    databaseName !== "travelease_test" ||
+    parsed.username ||
+    parsed.password
+  ) {
+    throw new Error("TEST_MONGO_URI must target the approved local travelease_test database");
+  }
+}
 
 function signTestToken(user) {
   return jwt.sign(
@@ -40,6 +66,68 @@ function connectTestSocket(origin, token) {
       clearTimeout(timeout);
       reject(new Error("Socket.IO test connection failed"));
     }, { once: true });
+  });
+}
+
+function rejectTestSocket(origin, token) {
+  return new Promise((resolve, reject) => {
+    const socketOrigin = origin.replace(/^http/, "ws");
+    const socket = new WebSocket(`${socketOrigin}/socket.io/?EIO=4&transport=websocket`);
+    const timeout = setTimeout(() => { socket.close(); reject(new Error("Socket.IO rejection timed out")); }, 5000);
+    socket.addEventListener("message", function receive(message) {
+      const packet = String(message.data);
+      if (packet === "2") return socket.send("3");
+      if (packet.startsWith("0{")) return socket.send(`40${JSON.stringify(token ? { token } : {})}`);
+      if (packet.startsWith("44")) {
+        clearTimeout(timeout);
+        socket.close();
+        return resolve(JSON.parse(packet.slice(2)).message);
+      }
+      if (packet.startsWith("40")) {
+        clearTimeout(timeout);
+        socket.close();
+        reject(new Error("Socket.IO accepted an invalid test session"));
+      }
+    });
+    socket.addEventListener("error", () => {
+      clearTimeout(timeout);
+      reject(new Error("Socket.IO invalid-session test connection failed"));
+    }, { once: true });
+  });
+}
+
+function watchRawSocketEvent(socket, eventName) {
+  const events = [];
+  const receive = (message) => {
+    const packet = String(message.data);
+    if (packet === "2") return socket.send("3");
+    if (!packet.startsWith("42")) return;
+    const event = JSON.parse(packet.slice(2));
+    if (event[0] === eventName) events.push(event[1]);
+  };
+  socket.addEventListener("message", receive);
+  return { events, stop: () => socket.removeEventListener("message", receive) };
+}
+
+function watchSocketClientEvent(socket, eventName) {
+  const events = [];
+  const receive = (payload) => events.push(payload);
+  socket.on(eventName, receive);
+  return { events, stop: () => socket.off(eventName, receive) };
+}
+
+function waitForSocketClientEvent(socket, eventName, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      socket.off(eventName, receive);
+      reject(new Error(`Timed out waiting for Socket.IO ${eventName}`));
+    }, timeoutMs);
+    const receive = (payload) => {
+      clearTimeout(timeout);
+      socket.off(eventName, receive);
+      resolve(payload);
+    };
+    socket.on(eventName, receive);
   });
 }
 
@@ -83,7 +171,7 @@ async function subscribeToJourney(socket, journeyId) {
 }
 
 test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async (t) => {
-  assert.match(databaseName, /test/i, "TEST_MONGO_URI must point to a database whose name contains 'test'");
+  assertSafeTestMongoUri(testMongoUri);
   process.env.JWT_SECRET = crypto.randomBytes(48).toString("hex");
   process.env.PAYMENT_MODE = "sandbox";
 
@@ -95,15 +183,21 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
 
   const suffix = crypto.randomUUID();
   const customerEmail = `integration-${suffix}@example.test`;
+  const otherCustomerEmail = `integration-other-customer-${suffix}@example.test`;
   const adminEmail = `integration-admin-${suffix}@example.test`;
   const operatorEmail = `integration-operator-${suffix}@example.test`;
   let customer;
+  let otherCustomer;
   let admin;
   let operator;
+  let otherOperator;
   let journeyId;
   let disposableJourneyId;
+  let adminJourneyId;
+  let otherOperatorJourneyId;
   let origin;
   const sockets = [];
+  const socketClients = [];
 
   await mongoose.connect(testMongoUri, { serverSelectionTimeoutMS: 8000 });
   await Promise.all([User.init(), Journey.init(), Booking.init(), Payment.init()]);
@@ -143,9 +237,10 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
     await t.test("registration, login, journey CRUD, idempotent booking, payment lifecycle and cancellation", async () => {
       let result = await send("/api/auth/register", {
         method: "POST",
-        body: { fullName: "Integration Customer", email: customerEmail, password: "integration-password-123" }
+        body: { fullName: "Integration Customer", email: customerEmail, password: "integration-password-123", role: "admin" }
       });
       assert.equal(result.response.status, 201);
+      assert.equal(result.payload.user.role, "customer", "public registration must not grant elevated roles");
 
       result = await send("/api/auth/login", {
         method: "POST",
@@ -155,11 +250,25 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
       const customerToken = result.payload.token;
       assert.ok(customerToken);
       customer = await User.findOne({ email: customerEmail });
+      otherCustomer = await User.create({
+        fullName: "Integration Other Customer",
+        email: otherCustomerEmail,
+        password: await bcrypt.hash("integration-other-customer-password", 10),
+        role: "customer"
+      });
 
       result = await send("/api/users/me", { token: customerToken });
       assert.equal(result.response.status, 200);
       assert.equal(Object.hasOwn(result.payload.user, "tokenVersion"), false);
       assert.equal(Object.hasOwn(result.payload.user, "password"), false);
+      assert.equal(await rejectTestSocket(origin), "Authentication required", "unauthenticated sockets must be rejected");
+      assert.equal(await rejectTestSocket(origin, "invalid.jwt.token"), "Invalid or expired session", "invalid JWTs must be rejected");
+      const expiredToken = jwt.sign(
+        { id: customer.id, role: "customer", tokenVersion: 0 },
+        process.env.JWT_SECRET,
+        { expiresIn: -1, issuer: "travelease-api", audience: "travelease-client" }
+      );
+      assert.equal(await rejectTestSocket(origin, expiredToken), "Invalid or expired session", "expired JWTs must be rejected");
 
       admin = await User.create({
         fullName: "Integration Admin",
@@ -175,33 +284,180 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
       });
       const adminToken = signTestToken(admin);
       const operatorToken = signTestToken(operator);
+      const otherCustomerToken = signTestToken(otherCustomer);
+
+      for (const method of ["POST", "PUT", "DELETE"]) {
+        const options = { method, token: customerToken };
+        if (method === "POST") options.body = journeyData();
+        if (method === "PUT") options.body = { ticketPrice: 2000 };
+        result = await send(method === "POST" ? "/api/journeys" : "/api/journeys/000000000000000000000001", options);
+        assert.equal(result.response.status, 403, `customers must not ${method.toLowerCase()} journeys`);
+      }
+      for (const method of ["GET", "POST", "PUT", "DELETE"]) {
+        const path = method === "GET" ? "/api/journeys/manage" : method === "POST" ? "/api/journeys" : "/api/journeys/000000000000000000000001";
+        result = await send(path, { method, ...(method === "POST" ? { body: journeyData() } : method === "PUT" ? { body: { ticketPrice: 2000 } } : {}) });
+        assert.equal(result.response.status, 401, `unauthenticated ${method} journey requests must be rejected`);
+      }
+
+      for (const [path, token, role] of [
+        ["/api/admin/dashboard", customerToken, "customer"],
+        ["/api/admin/dashboard", operatorToken, "operator"],
+        ["/api/users", customerToken, "customer"],
+        ["/api/users", operatorToken, "operator"],
+        ["/api/journeys/manage", customerToken, "customer"]
+      ]) {
+        result = await send(path, { token });
+        assert.equal(result.response.status, 403, `${role} must be denied ${path}`);
+      }
+      result = await send("/api/admin/dashboard", { token: adminToken });
+      assert.equal(result.response.status, 200);
+      result = await send("/api/users", { token: adminToken });
+      assert.equal(result.response.status, 200);
+
+      otherOperator = await User.create({
+        fullName: "Integration Other Operator",
+        email: `integration-other-operator-${suffix}@example.test`,
+        password: await bcrypt.hash("integration-other-operator-password", 10),
+        role: "operator"
+      });
+      const otherOperatorToken = signTestToken(otherOperator);
+      result = await send("/api/journeys/manage", { token: otherOperatorToken });
+      assert.equal(result.response.status, 200);
+      assert.deepEqual(result.payload, [], "operators should initially see only their own journeys");
+      result = await send("/api/journeys/manage", { token: operatorToken });
+      assert.equal(result.response.status, 200);
 
       result = await send("/api/journeys", { method: "POST", token: operatorToken, body: journeyData() });
       assert.equal(result.response.status, 201, JSON.stringify(result.payload));
       journeyId = result.payload.journey._id;
+      assert.equal(result.payload.journey.operator, operator.id);
+
+      result = await send("/api/journeys", { method: "POST", token: operatorToken, body: { company: "Missing Fields Transit" } });
+      assert.equal(result.response.status, 400, "journey creation must reject missing required fields");
+      result = await send("/api/journeys", { method: "POST", token: operatorToken, body: journeyData({ transportType: "Ferry" }) });
+      assert.equal(result.response.status, 400, "journey creation must reject unsupported transport types");
+      result = await send("/api/journeys", { method: "POST", token: operatorToken, body: journeyData({ destination: "Lahore" }) });
+      assert.equal(result.response.status, 400, "journey creation must reject identical origin and destination");
+      result = await send("/api/journeys", { method: "POST", token: operatorToken, body: journeyData({ totalSeats: 0 }) });
+      assert.equal(result.response.status, 400, "journey creation must reject invalid seat counts");
+
+      result = await send(`/api/journeys/${journeyId}`, { method: "PUT", token: operatorToken, body: {} });
+      assert.equal(result.response.status, 400, "journey updates must reject empty bodies");
+      result = await send(`/api/journeys/${journeyId}`, { method: "PUT", token: operatorToken, body: { operator: otherOperator.id } });
+      assert.equal(result.response.status, 400, "operators must not change journey ownership");
+      for (const method of ["GET", "PUT", "DELETE"]) {
+        result = await send("/api/journeys/not-an-object-id", {
+          method, token: method === "GET" ? undefined : operatorToken,
+          ...(method === "PUT" ? { body: { ticketPrice: 2000 } } : {})
+        });
+        assert.equal(result.response.status, 400, `malformed journey IDs must be rejected for ${method}`);
+      }
+      result = await send("/api/journeys/000000000000000000000099");
+      assert.equal(result.response.status, 404, "well-formed unknown journey IDs must return not found");
+
+      result = await send("/api/journeys", { token: customerToken });
+      assert.equal(result.response.status, 200);
+      assert.ok(result.payload.some((journey) => journey._id === journeyId), "public listing should include scheduled journeys");
+      const travelDate = futureDeparture.toISOString().slice(0, 10);
+      result = await send(`/api/journeys?origin=lahore&destination=ISLAM&transportType=Bus&travelDate=${travelDate}&status=scheduled`);
+      assert.equal(result.response.status, 200);
+      assert.deepEqual(result.payload.map((journey) => journey._id), [journeyId], "search should apply route, type, date and status filters");
+      result = await send("/api/journeys?transportType=Ferry");
+      assert.equal(result.response.status, 400, "search must reject invalid transport filters");
+      result = await send("/api/journeys?travelDate=2026-02-30");
+      assert.equal(result.response.status, 400, "search must reject invalid calendar dates");
+
+      result = await send("/api/journeys/manage", { token: operatorToken });
+      assert.equal(result.response.status, 200);
+      assert.deepEqual(result.payload.map((journey) => journey._id), [journeyId], "operators should see only assigned journeys");
+      result = await send("/api/journeys/manage", { token: otherOperatorToken });
+      assert.deepEqual(result.payload, [], "other operators must not see unassigned journeys");
+      result = await send("/api/journeys/manage", { token: adminToken });
+      assert.ok(result.payload.some((journey) => journey._id === journeyId), "admins should see operator-owned journeys");
+
+      result = await send("/api/journeys", { method: "POST", token: otherOperatorToken, body: journeyData({ origin: "Karachi" }) });
+      assert.equal(result.response.status, 201);
+      otherOperatorJourneyId = result.payload.journey._id;
+      result = await send("/api/journeys/manage", { token: operatorToken });
+      assert.equal(result.payload.some((journey) => journey._id === otherOperatorJourneyId), false);
+      result = await send("/api/journeys/manage", { token: adminToken });
+      assert.ok(result.payload.some((journey) => journey._id === otherOperatorJourneyId), "admins should see journeys assigned to every operator");
+
+      result = await send(`/api/journeys/${journeyId}`, {
+        method: "PUT", token: otherOperatorToken, body: { ticketPrice: 1 }
+      });
+      assert.equal(result.response.status, 403, "an operator cannot update another operator's journey");
+      result = await send(`/api/journeys/${journeyId}`, { method: "DELETE", token: otherOperatorToken });
+      assert.equal(result.response.status, 403, "an operator cannot delete another operator's journey");
 
       result = await send(`/api/journeys/${journeyId}`);
       assert.equal(result.response.status, 200);
       assert.equal(result.payload.availableSeats, 5);
+      assert.equal(result.payload._id, journeyId, "journey detail API should return the requested record");
 
       result = await send(`/api/journeys/${journeyId}`, {
         method: "PUT", token: adminToken, body: { ticketPrice: 2100 }
       });
       assert.equal(result.response.status, 200, JSON.stringify(result.payload));
       assert.equal(result.payload.journey.ticketPrice, 2100);
+      result = await send(`/api/journeys/${otherOperatorJourneyId}`, {
+        method: "PUT", token: adminToken, body: { ticketPrice: 2200 }
+      });
+      assert.equal(result.response.status, 200, "admins may update journeys owned by other operators");
+      assert.equal(result.payload.journey.ticketPrice, 2200);
+      result = await send(`/api/journeys/${otherOperatorJourneyId}`, { method: "DELETE", token: operatorToken });
+      assert.equal(result.response.status, 403, "an operator cannot delete another operator's journey");
+      result = await send(`/api/journeys/${otherOperatorJourneyId}`, { method: "DELETE", token: adminToken });
+      assert.equal(result.response.status, 200, "admins may delete journeys owned by other operators");
+      otherOperatorJourneyId = null;
+
+      result = await send("/api/journeys", { method: "POST", token: adminToken, body: journeyData({ origin: "Peshawar" }) });
+      assert.equal(result.response.status, 201);
+      adminJourneyId = result.payload.journey._id;
+      assert.equal(result.payload.journey.operator, null, "admin-created journeys should not be assigned to an operator");
+      result = await send(`/api/journeys/${adminJourneyId}`, { method: "PUT", token: adminToken, body: { ticketPrice: 2300 } });
+      assert.equal(result.response.status, 200, "admins may update unassigned journeys");
+      result = await send(`/api/journeys/${adminJourneyId}`, { method: "DELETE", token: adminToken });
+      assert.equal(result.response.status, 200, "admins may delete unassigned journeys");
+      adminJourneyId = null;
 
       result = await send("/api/journeys", { method: "POST", token: operatorToken, body: journeyData({ origin: "Karachi" }) });
       assert.equal(result.response.status, 201);
       disposableJourneyId = result.payload.journey._id;
+      result = await send(`/api/journeys/${disposableJourneyId}`, { method: "GET" });
+      assert.equal(result.response.status, 200, "journey details should be publicly viewable");
       result = await send(`/api/journeys/${disposableJourneyId}`, { method: "DELETE", token: operatorToken });
       assert.equal(result.response.status, 200);
 
       sockets.push(
         await connectTestSocket(origin, customerToken),
         await connectTestSocket(origin, adminToken),
-        await connectTestSocket(origin, operatorToken)
+        await connectTestSocket(origin, operatorToken),
+        await connectTestSocket(origin, signTestToken(otherOperator)),
+        await connectTestSocket(origin, signTestToken(otherCustomer))
       );
-      assert.deepEqual(await subscribeToJourney(sockets[0], journeyId), { ok: true });
+      for (const socket of sockets) {
+        assert.deepEqual(await subscribeToJourney(socket, journeyId), { ok: true }, "authenticated roles may subscribe to public seat availability");
+      }
+
+      const reconnectingClient = createSocketClient(origin, {
+        auth: { token: customerToken },
+        transports: ["websocket"],
+        reconnection: true,
+        reconnectionAttempts: 3,
+        reconnectionDelay: 100,
+        reconnectionDelayMax: 100,
+        timeout: 5000
+      });
+      socketClients.push(reconnectingClient);
+      await waitForSocketClientEvent(reconnectingClient, "connect");
+      const initialSubscription = await new Promise((resolve) => reconnectingClient.emit("journey:subscribe", journeyId, resolve));
+      assert.deepEqual(initialSubscription, { ok: true });
+      const reconnectPromise = waitForSocketClientEvent(reconnectingClient, "connect", 8000);
+      reconnectingClient.io.engine.transport.close();
+      await reconnectPromise;
+      const recoveredSubscription = await new Promise((resolve) => reconnectingClient.emit("journey:subscribe", journeyId, resolve));
+      assert.deepEqual(recoveredSubscription, { ok: true }, "a reconnected authenticated client can restore journey subscription");
 
       const bookingPayload = {
         journeyId,
@@ -210,11 +466,32 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
         email: customerEmail
       };
       const idempotencyHeaders = { "Idempotency-Key": `test-${suffix}` };
+      const eventWatches = [
+        watchRawSocketEvent(sockets[0], "booking:status"),
+        watchRawSocketEvent(sockets[0], "booking:created"),
+        watchRawSocketEvent(sockets[1], "booking:created"),
+        watchRawSocketEvent(sockets[1], "booking:status"),
+        watchRawSocketEvent(sockets[2], "booking:created"),
+        watchRawSocketEvent(sockets[2], "booking:status"),
+        watchRawSocketEvent(sockets[3], "booking:created"),
+        watchRawSocketEvent(sockets[3], "booking:status"),
+        watchRawSocketEvent(sockets[4], "booking:created"),
+        watchRawSocketEvent(sockets[4], "booking:status"),
+        watchSocketClientEvent(reconnectingClient, "booking:status"),
+        watchSocketClientEvent(reconnectingClient, "booking:created")
+      ];
+      const availabilityWatches = [
+        ...sockets.map((socket) => watchRawSocketEvent(socket, "journey:availability")),
+        watchSocketClientEvent(reconnectingClient, "journey:availability")
+      ];
+      const availabilityWaiters = sockets.map((socket) => waitForSocketEvent(socket, "journey:availability"));
+      availabilityWaiters.push(waitForSocketClientEvent(reconnectingClient, "journey:availability"));
       const creationEvents = [
         waitForSocketEvent(sockets[0], "booking:status"),
         waitForSocketEvent(sockets[1], "booking:created"),
         waitForSocketEvent(sockets[2], "booking:created"),
-        waitForSocketEvent(sockets[0], "journey:availability")
+        ...availabilityWaiters,
+        waitForSocketClientEvent(reconnectingClient, "booking:status")
       ];
       const [firstAttempt, repeatedAttempt] = await Promise.all([
         send("/api/bookings", { method: "POST", token: customerToken, body: bookingPayload, headers: idempotencyHeaders }),
@@ -223,47 +500,164 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
       assert.ok([200, 201].includes(firstAttempt.response.status));
       assert.ok([200, 201].includes(repeatedAttempt.response.status));
       assert.equal(firstAttempt.payload.booking._id, repeatedAttempt.payload.booking._id);
-      const [customerEvent, adminEvent, operatorEvent, availabilityEvent] = await Promise.all(creationEvents);
+      const [customerEvent, adminEvent, operatorEvent, ...additionalEvents] = await Promise.all(creationEvents);
       assert.equal(customerEvent.bookingId, firstAttempt.payload.booking._id);
       assert.equal(adminEvent.bookingId, firstAttempt.payload.booking._id);
       assert.equal(operatorEvent.bookingId, firstAttempt.payload.booking._id);
-      assert.equal(availabilityEvent.availableSeats, 3);
+      const availabilityEvents = additionalEvents.slice(0, availabilityWaiters.length);
+      const reconnectedCustomerEvent = additionalEvents.at(-1);
+      assert.ok(availabilityEvents.every((event) => event.availableSeats === 3), "seat availability should reach every subscribed role");
+      assert.deepEqual(availabilityEvents[0], { journeyId, availableSeats: 3, status: "scheduled" },
+        "availability events should contain only the public inventory fields");
+      assert.equal(reconnectedCustomerEvent.bookingId, firstAttempt.payload.booking._id,
+        "the reconnected customer should receive future private booking updates");
+      for (const event of [customerEvent, adminEvent, operatorEvent, reconnectedCustomerEvent]) {
+        assert.deepEqual(Object.keys(event).sort(), ["bookingId", "bookingReference", "journeyId", "paymentStatus", "status"].sort());
+        assert.equal(Object.hasOwn(event, "passengerName"), false);
+        assert.equal(Object.hasOwn(event, "email"), false);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.deepEqual(eventWatches.map((watch) => watch.events.length), [1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0],
+        "booking events should reach only the customer, admin and assigned operator, once each");
+      assert.deepEqual(availabilityWatches.map((watch) => watch.events.length), [1, 1, 1, 1, 1, 1],
+        "each subscribed socket should receive one availability event");
+      for (const watch of eventWatches) watch.stop();
+      for (const watch of availabilityWatches) watch.stop();
       const bookingId = firstAttempt.payload.booking._id;
       assert.equal(firstAttempt.payload.booking.paymentStatus, "unpaid");
 
-      let journey = await Journey.findById(journeyId);
+      journey = await Journey.findById(journeyId);
       assert.equal(journey.availableSeats, 3, "the repeated request must reserve inventory only once");
+      assert.equal(await Booking.countDocuments({ customer: customer._id, idempotencyKey: idempotencyHeaders["Idempotency-Key"] }), 1,
+        "replaying the same idempotency key must persist only one booking");
 
       result = await send("/api/bookings", {
         method: "POST", token: customerToken, body: { ...bookingPayload, passengers: 1 }, headers: idempotencyHeaders
       });
       assert.equal(result.response.status, 409, "reusing a key with a different payload must conflict");
 
+      const paymentPayload = { bookingId, paymentMethod: "sandbox_card", testOutcome: "declined" };
+      const paymentErrors = [
+        { options: {}, expected: 401, label: "unauthenticated payment attempt" },
+        { options: { token: operatorToken }, expected: 403, label: "operator payment attempt" },
+        { options: { token: adminToken }, expected: 403, label: "admin payment attempt" },
+        { options: { token: otherCustomerToken, headers: { "Idempotency-Key": `other-customer-${suffix}` } }, expected: 404, label: "payment attempt against another customer's booking" },
+        { options: { token: customerToken, body: { ...paymentPayload, extra: true } }, expected: 400, label: "unexpected payment field" },
+        { options: { token: customerToken, body: { ...paymentPayload, bookingId: "not-an-object-id" } }, expected: 400, label: "malformed booking id" },
+        { options: { token: customerToken, body: { ...paymentPayload, bookingId: "000000000000000000000099" }, headers: { "Idempotency-Key": `unknown-booking-${suffix}` } }, expected: 404, label: "unknown booking id" },
+        { options: { token: customerToken, body: { ...paymentPayload, paymentMethod: "card" } }, expected: 400, label: "unsupported payment method" },
+        { options: { token: customerToken, body: { ...paymentPayload, testOutcome: "refunded" } }, expected: 400, label: "unsupported test outcome" },
+        { options: { token: customerToken, body: { bookingId } }, expected: 400, label: "missing payment method and outcome" },
+        { options: { token: customerToken, body: paymentPayload }, expected: 400, label: "missing payment idempotency key" },
+        { options: { token: customerToken, body: paymentPayload, headers: { "Idempotency-Key": "bad key" } }, expected: 400, label: "malformed payment idempotency key" }
+      ];
+      for (const { options, expected, label } of paymentErrors) {
+        result = await send("/api/payments/sandbox", { method: "POST", body: options.body ?? paymentPayload, ...options });
+        assert.equal(result.response.status, expected, `${label} should return ${expected}`);
+      }
+      const previousPaymentMode = process.env.PAYMENT_MODE;
+      try {
+        process.env.PAYMENT_MODE = "disabled";
+        result = await send("/api/payments/sandbox", { method: "POST", token: customerToken, body: paymentPayload });
+      } finally {
+        process.env.PAYMENT_MODE = previousPaymentMode;
+      }
+      assert.equal(result.response.status, 503, "sandbox payments must respect the disabled mode");
+
+      const declinedPayload = { ...paymentPayload };
+      const declinedKey = { "Idempotency-Key": `payment-declined-${suffix}` };
       const paymentStatusEvents = [
         waitForSocketEvent(sockets[0], "booking:status"),
         waitForSocketEvent(sockets[1], "booking:status"),
         waitForSocketEvent(sockets[2], "booking:status")
       ];
-      result = await send("/api/payments/sandbox", {
-        method: "POST", token: customerToken,
-        body: { bookingId, paymentMethod: "sandbox_card", testOutcome: "declined" }
-      });
-      assert.equal(result.response.status, 201, JSON.stringify(result.payload));
-      assert.equal(result.payload.booking.paymentStatus, "test_failed");
+      const declinedAttempts = await Promise.all([
+        send("/api/payments/sandbox", { method: "POST", token: customerToken, body: declinedPayload, headers: declinedKey }),
+        send("/api/payments/sandbox", { method: "POST", token: customerToken, body: declinedPayload, headers: declinedKey })
+      ]);
+      assert.deepEqual(declinedAttempts.map((attempt) => attempt.response.status).sort(), [200, 201],
+        "concurrent identical declined requests with one key must create one sandbox attempt and replay it");
+      assert.equal(declinedAttempts[0].payload.payment._id, declinedAttempts[1].payload.payment._id);
+      assert.equal(declinedAttempts.find((attempt) => attempt.response.status === 200).payload.replayed, true);
+      const declinedAttempt = declinedAttempts.find((attempt) => attempt.response.status === 201);
+      const declinedPaymentId = declinedAttempt.payload.payment._id;
+      assert.equal(declinedAttempt.payload.sandbox, true);
+      assert.equal(declinedAttempt.payload.payment.status, "test_failed");
+      assert.equal(declinedAttempt.payload.payment.mode, "sandbox");
+      assert.equal(declinedAttempt.payload.payment.amount, bookingPayload.passengers * 2100);
+      assert.equal(declinedAttempt.payload.booking.paymentStatus, "test_failed");
+      assert.equal(Object.hasOwn(declinedAttempt.payload.payment, "idempotencyKey"), false);
+      assert.equal(Object.hasOwn(declinedAttempt.payload.payment, "idempotencyFingerprint"), false);
+      assert.equal(Object.hasOwn(declinedAttempt.payload.payment, "idempotencyKey"), false);
+      assert.equal(Object.hasOwn(declinedAttempt.payload.payment, "idempotencyFingerprint"), false);
+      assert.equal(await Payment.countDocuments({ booking: bookingId, status: "test_failed" }), 1,
+        "an idempotent retry must not create a second declined record");
+      let storedBooking = await Booking.findById(bookingId);
+      assert.equal(storedBooking.paymentStatus, "test_failed");
       const paymentEvents = await Promise.all(paymentStatusEvents);
       assert.ok(paymentEvents.every((event) => event.paymentStatus === "test_failed"));
 
       result = await send("/api/payments/sandbox", {
         method: "POST", token: customerToken,
-        body: { bookingId, paymentMethod: "sandbox_card", testOutcome: "approved" }
+        body: { ...declinedPayload, testOutcome: "approved" }, headers: declinedKey
       });
-      assert.equal(result.response.status, 201, JSON.stringify(result.payload));
-      assert.equal(result.payload.booking.paymentStatus, "test_succeeded");
+      assert.equal(result.response.status, 409, "one key cannot be reused for a different payment outcome");
+
+      result = await send("/api/payments", { token: otherCustomerToken });
+      assert.equal(result.response.status, 200);
+      assert.deepEqual(result.payload, [], "customers should only see their own payment attempts");
+      result = await send(`/api/payments/${declinedPaymentId}`, { token: otherCustomerToken });
+      assert.equal(result.response.status, 404, "customers cannot access another customer's payment");
+
+      const approvalRequests = ["payment-approved-a", "payment-approved-b"].map((key) => send("/api/payments/sandbox", {
+        method: "POST", token: customerToken,
+        body: { bookingId, paymentMethod: "sandbox_wallet", testOutcome: "approved" },
+        headers: { "Idempotency-Key": `${key}-${suffix}` }
+      }));
+      const approvalAttempts = await Promise.all(approvalRequests);
+      assert.deepEqual(approvalAttempts.map((attempt) => attempt.response.status).sort(), [201, 409],
+        "concurrent successful attempts must permit at most one success per booking");
+      const successfulAttempt = approvalAttempts.find((attempt) => attempt.response.status === 201);
+      const successfulPaymentId = successfulAttempt.payload.payment._id;
+      assert.equal(successfulAttempt.payload.payment.status, "test_succeeded");
+      assert.equal(successfulAttempt.payload.booking.paymentStatus, "test_succeeded");
+      assert.equal(await Payment.countDocuments({ booking: bookingId, status: "test_succeeded" }), 1);
+      storedBooking = await Booking.findById(bookingId);
+      assert.equal(storedBooking.paymentStatus, "test_succeeded");
+
+      const successfulIndex = approvalAttempts.findIndex((attempt) => attempt.response.status === 201);
+      const replayedSuccess = await send("/api/payments/sandbox", {
+        method: "POST", token: customerToken,
+        body: { bookingId, paymentMethod: "sandbox_wallet", testOutcome: "approved" },
+        headers: { "Idempotency-Key": `payment-approved-${successfulIndex === 0 ? "a" : "b"}-${suffix}` }
+      });
+      assert.equal(replayedSuccess.response.status, 200);
+      assert.equal(replayedSuccess.payload.payment._id, successfulPaymentId);
+      assert.equal(replayedSuccess.payload.replayed, true);
+      result = await send("/api/payments/sandbox", {
+        method: "POST", token: customerToken,
+        body: { bookingId, paymentMethod: "sandbox_card", testOutcome: "approved" },
+        headers: { "Idempotency-Key": `payment-approved-new-${suffix}` }
+      });
+      assert.equal(result.response.status, 409, "a booking already paid successfully cannot receive another successful payment");
+      assert.equal(await Payment.countDocuments({ booking: bookingId, status: "test_succeeded" }), 1);
+
+      result = await send(`/api/payments/${successfulPaymentId}`, { token: customerToken });
+      assert.equal(result.response.status, 200);
+      assert.equal(result.payload.payment.status, "test_succeeded");
 
       result = await send(`/api/bookings/${bookingId}/cancel`, { method: "PATCH", token: customerToken, body: {} });
       assert.equal(result.response.status, 200, JSON.stringify(result.payload));
       assert.equal(result.payload.booking.status, "cancelled");
       assert.equal(result.payload.booking.paymentStatus, "cancelled");
+      const cancelledBooking = await Booking.findById(bookingId);
+      assert.equal(cancelledBooking.paymentStatus, "cancelled", "cancellation should update the booking payment state");
+      const immutablePaymentRecords = await Payment.find({ booking: bookingId }).sort({ status: 1 });
+      assert.equal(immutablePaymentRecords.length, 2);
+      assert.deepEqual(immutablePaymentRecords.map((payment) => payment.status).sort(), ["test_failed", "test_succeeded"],
+        "payment attempt outcomes remain immutable when the booking is cancelled");
+      result = await send(`/api/bookings/${bookingId}/cancel`, { method: "PATCH", token: customerToken, body: {} });
+      assert.equal(result.response.status, 200, "repeated customer cancellation should not double-restore seats");
 
       journey = await Journey.findById(journeyId);
       assert.equal(journey.availableSeats, 5, "cancellation must restore the reserved seats");
@@ -275,11 +669,14 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
     if (customer) {
       await Payment.deleteMany({ customer: customer._id });
       await Booking.deleteMany({ customer: customer._id });
-      await Journey.deleteMany({ _id: { $in: [journeyId, disposableJourneyId].filter(Boolean) } });
+      await Journey.deleteMany({ _id: { $in: [journeyId, disposableJourneyId, adminJourneyId, otherOperatorJourneyId].filter(Boolean) } });
       await User.deleteOne({ _id: customer._id });
     }
+    if (otherCustomer) await User.deleteOne({ _id: otherCustomer._id });
     if (admin) await User.deleteOne({ _id: admin._id });
     if (operator) await User.deleteOne({ _id: operator._id });
+    if (otherOperator) await User.deleteOne({ _id: otherOperator._id });
+    for (const socket of socketClients) socket.disconnect();
     for (const socket of sockets) socket.close();
     await new Promise((resolve) => io.close(resolve));
     await mongoose.disconnect();
