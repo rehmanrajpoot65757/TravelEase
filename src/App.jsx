@@ -203,6 +203,7 @@ export default function App() {
   const [managedJourneys, setManagedJourneys] = useState([]);
   const [bookings, setBookings] = useState([]);
   const [users, setUsers] = useState([]);
+  const [operatorLoadError, setOperatorLoadError] = useState("");
   const [dashboard, setDashboard] = useState(null);
   const [selected, setSelected] = useState(null);
   const [passengers, setPassengers] = useState(1);
@@ -361,14 +362,35 @@ export default function App() {
     let current = true;
     const loadPageData = async () => {
       try {
+        if (page === "Journey Management") {
+          const requests = [
+            refreshManagedJourneys().catch((requestError) => {
+              if (current) setRequestError(requestError);
+            })
+          ];
+
+          if (authUser?.role === "admin") {
+            setUsers([]);
+            setOperatorLoadError("");
+            requests.push(api.get("/users?role=operator&page=1&limit=100")
+              .then((result) => {
+                if (current) setUsers(result.users || []);
+              })
+              .catch(() => {
+                if (current) {
+                  setUsers([]);
+                  setOperatorLoadError("Unable to load operators. Check your connection and try again. Journey assignment is unavailable.");
+                }
+              }));
+          }
+
+          await Promise.all(requests);
+          return;
+        }
         if (page === "My Bookings" || page === "Booking Management") await refreshBookings();
-        if (page === "Journey Management" || page === "Operator Dashboard") await refreshManagedJourneys();
+        if (page === "Operator Dashboard") await refreshManagedJourneys();
         if (page === "Operator Dashboard") await refreshBookings();
         if (page === "Admin Dashboard" && authUser?.role === "admin") await refreshDashboard();
-        if (page === "Journey Management" && authUser?.role === "admin") {
-          const result = await api.get("/users?role=operator&page=1&limit=100");
-          if (current) setUsers(result.users || []);
-        }
         if ((page === "User Management" || page === "Operator Management") && authUser?.role === "admin") {
           const result = await api.get("/users?page=1&limit=100");
           if (current) setUsers(result.users || []);
@@ -880,7 +902,7 @@ export default function App() {
 
       {["Operator Dashboard", "Admin Dashboard", "Journey Management", "Booking Management", "User Management", "Operator Management"].includes(page) && <Suspense fallback={<main className="innerPage muted" role="status" aria-live="polite">Loading management tools…</main>}>
         <ManagementPage
-          page={page} authUser={authUser} dashboard={dashboard} managedJourneys={managedJourneys}
+          page={page} authUser={authUser} dashboard={dashboard} managedJourneys={managedJourneys} operatorLoadError={operatorLoadError}
           bookings={bookings} users={users} formatPrice={formatPrice} go={go} setAuthMode={setAuthMode}
           setNotice={setNotice} addJourney={addJourney} loading={loading} newCompany={newCompany}
           setNewCompany={setNewCompany} newTransport={newTransport} setNewTransport={setNewTransport}

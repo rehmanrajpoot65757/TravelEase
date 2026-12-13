@@ -40,7 +40,7 @@ function Field({ label, ...props }) {
 }
 
 export default function ManagementPage({
-  page, authUser, dashboard, managedJourneys, bookings, users, formatPrice, go,
+  page, authUser, dashboard, managedJourneys, bookings, users, operatorLoadError, formatPrice, go,
   setAuthMode, addJourney, loading, newCompany, setNewCompany, newTransport,
   setNewTransport, newFrom, setNewFrom, newTo, setNewTo, newDeparture,
   setNewDeparture, newArrival, setNewArrival, newPrice, setNewPrice, newSeats,
@@ -137,6 +137,7 @@ export default function ManagementPage({
 
       {authUser && page === "Journey Management" && (canManage ? <>
         <header className="managementHeader"><div><span className="managementEyebrow">{isAdmin ? "PLATFORM OPERATIONS" : "OPERATOR WORKSPACE"}</span><h1>Journey management</h1><p>{isAdmin ? "Create, assign and maintain journeys across TravelEase." : "Create and manage journeys assigned to your Operator account."}</p></div><span className="managementCount">{managedJourneys.length} journeys</span></header>
+        {isAdmin && operatorLoadError && <p className="appNotice errorNotice" role="alert">{operatorLoadError}</p>}
         <details className="managementPanel journeyCreatePanel"><summary><span><b>+</b> Add a new journey</span><small>Enter transport and schedule details</small></summary>
           <form className="managementFormGrid" onSubmit={addJourney}>
             <label className="managementField">Transport company<input required maxLength="120" value={newCompany} onChange={(event) => setNewCompany(event.target.value)} placeholder="Company name" /></label>
