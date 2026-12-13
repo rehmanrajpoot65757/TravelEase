@@ -19,6 +19,7 @@ a{text-decoration:none;color:inherit}
 .signup:hover,.primaryBtn:hover{background:#076b5a;transform:translateY(-2px)}
 .hero{padding:76px 7% 95px;display:grid;grid-template-columns:1fr 1fr;gap:6%;align-items:center;background:linear-gradient(120deg,#f1faf7,#fff 68%)}
 .eyebrow,.sectionTag{font-size:10px;font-weight:800;letter-spacing:1.8px;color:#086f5d}
+.demoSampleLabel{display:inline-block;width:max-content;padding:3px 7px;border:1px solid #b8ded2;border-radius:999px;background:#eff8f5;color:#086f5d;font-size:9px;font-weight:800;letter-spacing:.7px}
 .eyebrow{background:#e5f5f1;display:inline-block;padding:10px 14px;border-radius:30px}
 .hero h1{font-family:'Plus Jakarta Sans';font-size:clamp(42px,5vw,67px);line-height:1.13;letter-spacing:-3px;margin:24px 0;color:#102e45}
 .hero h1 span{color:#086f5d}

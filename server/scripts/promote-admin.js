@@ -16,7 +16,13 @@ async function promoteAdmin() {
 
 promoteAdmin()
   .catch((error) => {
-    console.error("Admin promotion failed:", error.message);
+    const name = typeof error?.name === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(error.name)
+      ? error.name
+      : "Error";
+    const code = typeof error?.code === "string" || typeof error?.code === "number"
+      ? String(error.code).replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 80)
+      : undefined;
+    console.error("Admin promotion failed:", { name, ...(code ? { code } : {}) });
     process.exitCode = 1;
   })
   .finally(async () => {

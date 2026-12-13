@@ -9,6 +9,10 @@ const { authenticate, authorize } = require("../middleware/auth");
 const router = express.Router();
 const allowedProfileFields = ["fullName", "phone"];
 
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 router.use(authenticate);
 
 router.get("/me", (req, res) => res.json({ user: req.user }));
@@ -64,10 +68,21 @@ router.get("/", authorize("admin"), async (req, res, next) => {
     if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
       return res.status(400).json({ message: "page must be positive and limit must be between 1 and 100" });
     }
+    const filter = {};
+    if (req.query.role) {
+      if (!["customer", "operator", "admin"].includes(req.query.role)) return res.status(400).json({ message: "Invalid role filter" });
+      filter.role = req.query.role;
+    }
+    if (req.query.q) {
+      const search = String(req.query.q).trim();
+      if (!search || search.length > 120) return res.status(400).json({ message: "Search must be between 1 and 120 characters" });
+      const pattern = new RegExp(escapeRegex(search), "i");
+      filter.$or = [{ fullName: pattern }, { email: pattern }];
+    }
     const [users, total] = await Promise.all([
-      User.find().select("-password -tokenVersion").sort({ createdAt: -1 })
+      User.find(filter).select("-password -tokenVersion").sort({ createdAt: -1 })
         .skip((page - 1) * limit).limit(limit).lean(),
-      User.countDocuments()
+      User.countDocuments(filter)
     ]);
     res.set("X-Total-Count", String(total));
     res.json({ users, page, limit, total });
@@ -76,9 +91,47 @@ router.get("/", authorize("admin"), async (req, res, next) => {
   }
 });
 
+router.post("/operators", authorize("admin"), async (req, res, next) => {
+  try {
+    const allowedFields = ["fullName", "email", "password", "phone"];
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body) ||
+      Object.keys(req.body).some((key) => !allowedFields.includes(key))) {
+      return res.status(400).json({ message: "Only name, email, password and optional phone are accepted" });
+    }
+    const { fullName, email, password, phone } = req.body;
+    if (typeof fullName !== "string" || !fullName.trim() || fullName.trim().length > 120 ||
+      typeof email !== "string" || !email.trim() || typeof password !== "string" ||
+      (phone !== undefined && typeof phone !== "string")) {
+      return res.status(400).json({ message: "Enter a valid name, email, password and phone value" });
+    }
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) || normalizedEmail.length > 254) {
+      return res.status(400).json({ message: "Enter a valid email address" });
+    }
+    if (password.length < 12 || password.length > 72) {
+      return res.status(400).json({ message: "Operator passwords must be between 12 and 72 characters" });
+    }
+    const user = await User.create({
+      fullName: fullName.trim(),
+      email: normalizedEmail,
+      password: await bcrypt.hash(password, 12),
+      phone: typeof phone === "string" ? phone.trim() : "",
+      role: "operator"
+    });
+    res.status(201).json({ message: "Operator account created", user: user.toJSON() });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ message: "Email already registered" });
+    if (error.name === "ValidationError") return res.status(400).json({ message: error.message });
+    next(error);
+  }
+});
+
 router.patch("/:id/role", authorize("admin"), async (req, res, next) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: "Invalid user id" });
+    if (!req.body || Object.keys(req.body).length !== 1 || !Object.hasOwn(req.body, "role")) {
+      return res.status(400).json({ message: "Supply only a role" });
+    }
     const { role } = req.body || {};
     if (!["customer", "operator", "admin"].includes(role)) {
       return res.status(400).json({ message: "Role must be customer, operator or admin" });

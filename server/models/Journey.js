@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const crypto = require("crypto");
 
 const journeySchema = new mongoose.Schema(
   {
@@ -6,6 +7,20 @@ const journeySchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       default: null
+    },
+    deduplicationKey: {
+      type: String,
+      select: false
+    },
+    isDemo: {
+      type: Boolean,
+      default: false,
+      immutable: true
+    },
+    demoKey: {
+      type: String,
+      select: false,
+      immutable: true
     },
     company: {
       type: String,
@@ -79,11 +94,29 @@ const journeySchema = new mongoose.Schema(
       required: true
     }
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+    toJSON: {
+      transform: (_doc, ret) => {
+        delete ret.deduplicationKey;
+        delete ret.demoKey;
+        delete ret.__v;
+        return ret;
+      }
+    }
+  }
 );
 
 journeySchema.index({ status: 1, departureDateTime: 1 });
 journeySchema.index({ operator: 1, departureDateTime: 1 });
+journeySchema.index(
+  { deduplicationKey: 1 },
+  { unique: true, partialFilterExpression: { deduplicationKey: { $type: "string" } } }
+);
+journeySchema.index(
+  { demoKey: 1 },
+  { unique: true, partialFilterExpression: { demoKey: { $type: "string" } } }
+);
 
 journeySchema.pre("validate", function validateJourney() {
   if (this.origin && this.destination && this.origin.toLowerCase() === this.destination.toLowerCase()) {
@@ -94,6 +127,16 @@ journeySchema.pre("validate", function validateJourney() {
   }
   if (this.totalSeats != null && this.availableSeats != null && this.availableSeats > this.totalSeats) {
     this.invalidate("availableSeats", "Available seats cannot exceed total seats");
+  }
+  if (this.company && this.transportType && this.origin && this.destination && this.departureDateTime instanceof Date && !Number.isNaN(this.departureDateTime.getTime())) {
+    const identity = [
+      this.company.trim().toLowerCase(),
+      this.transportType,
+      this.origin.trim().toLowerCase(),
+      this.destination.trim().toLowerCase(),
+      this.departureDateTime.toISOString()
+    ];
+    this.deduplicationKey = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
   }
 });
 

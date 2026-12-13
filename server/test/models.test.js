@@ -24,6 +24,14 @@ test("journey model accepts valid journey data", async () => {
   await assert.doesNotReject(validJourney().validate());
 });
 
+test("demo journeys retain a public demo marker and hide their seed key", async () => {
+  const journey = validJourney({ isDemo: true, demoKey: "academic-demo-test" });
+  await journey.validate();
+  const serialized = journey.toJSON();
+  assert.equal(serialized.isDemo, true);
+  assert.equal(Object.hasOwn(serialized, "demoKey"), false);
+});
+
 test("journey model rejects invalid route, schedule and inventory", async () => {
   const journey = validJourney({
     destination: "lahore",

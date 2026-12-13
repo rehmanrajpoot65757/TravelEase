@@ -10,8 +10,9 @@ router.use(authenticate, authorize("admin"));
 
 router.get("/dashboard", async (req, res, next) => {
   try {
-    const [users, journeys, bookings, bookingStatuses, paymentSummary, recentBookings, recentPayments] = await Promise.all([
+    const [users, operators, journeys, bookings, bookingStatuses, paymentSummary, recentBookings, recentPayments] = await Promise.all([
       User.countDocuments(),
+      User.countDocuments({ role: "operator" }),
       Journey.countDocuments(),
       Booking.countDocuments(),
       Booking.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]),
@@ -28,7 +29,7 @@ router.get("/dashboard", async (req, res, next) => {
 
     const paymentByStatus = Object.fromEntries(paymentSummary.map((row) => [row._id, row]));
     res.json({
-      totals: { users, journeys, bookings },
+      totals: { users, operators, journeys, bookings },
       bookingStatuses: Object.fromEntries(bookingStatuses.map((row) => [row._id, row.count])),
       revenue: {
         actual: 0,

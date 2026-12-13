@@ -74,6 +74,10 @@ const pageMetadata = {
   "User Management": {
     title: "User Management | TravelEase",
     description: "Manage TravelEase user accounts and account roles."
+  },
+  "Operator Management": {
+    title: "Operator Management | TravelEase",
+    description: "Manage TravelEase transport operator accounts and journey assignments."
   }
 };
 
@@ -96,7 +100,8 @@ function pageFromLocation() {
     admin: "Admin Dashboard",
     "journey-management": "Journey Management",
     "booking-management": "Booking Management",
-    "user-management": "User Management"
+    "user-management": "User Management",
+    "operator-management": "Operator Management"
   };
   return routes[new URLSearchParams(window.location.search).get("page")] || "Home";
 }
@@ -116,7 +121,8 @@ function urlForPage(page) {
     "Admin Dashboard": "admin",
     "Journey Management": "journey-management",
     "Booking Management": "booking-management",
-    "User Management": "user-management"
+    "User Management": "user-management",
+    "Operator Management": "operator-management"
   };
   const route = routes[page];
   return route ? `/?page=${route}` : "/";
@@ -126,6 +132,18 @@ function dateTime(value, options = {}) {
   if (!value) return "—";
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? "—" : parsed.toLocaleString(undefined, options);
+}
+
+function journeyTravelDate(value) {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return "";
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Karachi",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(parsed).map((part) => [part.type, part.value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
 function journeyFromApi(journey) {
@@ -150,6 +168,7 @@ function bookingFromApi(booking) {
     company: booking.company || booking.journey?.company,
     from: booking.from || booking.journey?.origin,
     to: booking.to || booking.journey?.destination,
+    isDemo: booking.journeyIsDemo === true || booking.journey?.isDemo === true,
     passengers: booking.passengers ?? booking.seat ?? 1,
     price: booking.totalPrice ?? booking.price ?? 0,
     date: dateTime(booking.travelDate || booking.departureDateTime),
@@ -165,7 +184,7 @@ function formatPrice(value) {
 function JourneyCard({ journey, onSelect, action = "View journey" }) {
   return (
     <article className="tripCard">
-      <div><span className="sectionTag">{journey.type?.toUpperCase()}</span><h3>{journey.company}</h3><p>{journey.from} → {journey.to}</p></div>
+      <div><span className="sectionTag">{journey.type?.toUpperCase()}</span><h3>{journey.company}</h3>{journey.isDemo && <small className="demoSampleLabel">DEMO / ACADEMIC SAMPLE</small>}<p>{journey.from} → {journey.to}</p></div>
       <div><strong>{journey.time}</strong><small>Departure · {dateTime(journey.departureDateTime, { dateStyle: "medium" })}</small></div>
       <div><strong>{journey.arrival}</strong><small>Arrival</small></div>
       <div><strong>{formatPrice(journey.price)}</strong><small>{journey.seats} seats available</small></div>
@@ -198,11 +217,12 @@ export default function App() {
   const [passengerName, setPassengerName] = useState("");
   const [passengerEmail, setPassengerEmail] = useState("");
   const [newCompany, setNewCompany] = useState("");
-  const [newTransport, setNewTransport] = useState("Bus");
+  const [newTransport, setNewTransport] = useState("");
   const [newFrom, setNewFrom] = useState("");
   const [newTo, setNewTo] = useState("");
-  const [newPrice, setNewPrice] = useState("2500");
-  const [newSeats, setNewSeats] = useState("40");
+  const [newPrice, setNewPrice] = useState("");
+  const [newSeats, setNewSeats] = useState("");
+  const [newAvailableSeats, setNewAvailableSeats] = useState("");
   const [newDeparture, setNewDeparture] = useState("");
   const [newArrival, setNewArrival] = useState("");
   const [profileName, setProfileName] = useState("");
@@ -345,7 +365,11 @@ export default function App() {
         if (page === "Journey Management" || page === "Operator Dashboard") await refreshManagedJourneys();
         if (page === "Operator Dashboard") await refreshBookings();
         if (page === "Admin Dashboard" && authUser?.role === "admin") await refreshDashboard();
-        if (page === "User Management" && authUser?.role === "admin") {
+        if (page === "Journey Management" && authUser?.role === "admin") {
+          const result = await api.get("/users?role=operator&page=1&limit=100");
+          if (current) setUsers(result.users || []);
+        }
+        if ((page === "User Management" || page === "Operator Management") && authUser?.role === "admin") {
           const result = await api.get("/users?page=1&limit=100");
           if (current) setUsers(result.users || []);
         }
@@ -430,7 +454,7 @@ export default function App() {
     journey.type === transport &&
     journey.from?.toLowerCase().includes(from.toLowerCase()) &&
     journey.to?.toLowerCase().includes(to.toLowerCase()) &&
-    (!date || String(journey.departureDateTime || "").slice(0, 10) === date)
+    (!date || journeyTravelDate(journey.departureDateTime) === date)
   ), [journeys, transport, from, to, date]);
 
   const commonDestination = transport === "Bus" ? "Islamabad" : "Karachi";
@@ -594,13 +618,18 @@ export default function App() {
         departureDateTime: new Date(newDeparture).toISOString(),
         arrivalDateTime: new Date(newArrival).toISOString(),
         ticketPrice: Number(newPrice),
-        totalSeats: Number(newSeats)
+        totalSeats: Number(newSeats),
+        availableSeats: Number(newAvailableSeats)
       });
       await refreshManagedJourneys();
       setNewFrom("");
       setNewTo("");
       setNewDeparture("");
       setNewArrival("");
+      setNewTransport("");
+      setNewPrice("");
+      setNewSeats("");
+      setNewAvailableSeats("");
       setNotice("Journey added.");
     } catch (requestError) {
       setRequestError(requestError);
@@ -632,6 +661,49 @@ export default function App() {
     } catch (requestError) {
       setRequestError(requestError);
       refreshManagedJourneys().catch(() => {});
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function updateJourney(journeyId, updates) {
+    setLoading(true);
+    try {
+      await api.put(`/journeys/${journeyId}`, updates);
+      await refreshManagedJourneys();
+      setNotice("Journey details updated.");
+    } catch (requestError) {
+      setRequestError(requestError);
+      throw requestError;
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function assignJourney(journeyId, operatorId) {
+    setLoading(true);
+    try {
+      await api.patch(`/journeys/${journeyId}/operator`, { operatorId: operatorId || null });
+      await refreshManagedJourneys();
+      setNotice(operatorId ? "Journey assigned to operator." : "Journey unassigned.");
+    } catch (requestError) {
+      setRequestError(requestError);
+      throw requestError;
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function createOperator(account) {
+    setLoading(true);
+    try {
+      const result = await api.post("/users/operators", account);
+      setUsers((items) => [result.user, ...items.filter((item) => item._id !== result.user._id)]);
+      setNotice("Operator account created.");
+      return result.user;
+    } catch (requestError) {
+      setRequestError(requestError);
+      throw requestError;
     } finally {
       setLoading(false);
     }
@@ -764,7 +836,7 @@ export default function App() {
       </main>}
 
       {page === "Journey Details" && selected && <main className="innerPage">
-        <span className="sectionTag">JOURNEY DETAILS</span><h1>{selected.company}</h1>
+        <span className="sectionTag">JOURNEY DETAILS</span><h1>{selected.company}</h1>{selected.isDemo && <p className="demoSampleLabel">DEMO / ACADEMIC SAMPLE</p>}
         <div className="tripCard"><div><strong>{selected.from}</strong><small>{selected.time}</small></div><div>────────→</div><div><strong>{selected.to}</strong><small>{selected.arrival}</small></div><div><strong>{formatPrice(selected.price)}</strong><small>{selected.type}</small></div></div>
         <h2>Choose passenger count</h2><div className="seatGrid">{Array.from({ length: Math.min(20, selected.seats) }, (_, index) => index + 1).map((count) => <button key={count} type="button" aria-pressed={passengers === count} className={`seat ${passengers === count ? "chosen" : ""}`} onClick={() => setPassengers(count)}>{count}</button>)}</div>
         <p className="muted">Each selection reserves that many seats. Specific seat numbers are not assigned by this system.</p>
@@ -772,7 +844,7 @@ export default function App() {
       </main>}
 
       {page === "Booking" && <main className="innerPage"><span className="sectionTag">BOOK YOUR TRIP</span><h1>Booking summary</h1>
-        {selected && <div className="tripCard"><div><strong>{selected.company}</strong><small>{selected.from} → {selected.to}</small></div><div><strong>{passengers} passenger{passengers === 1 ? "" : "s"}</strong></div><div><strong>{formatPrice(selected.price * passengers)}</strong></div></div>}
+        {selected && <div className="tripCard"><div><strong>{selected.company}</strong>{selected.isDemo && <small className="demoSampleLabel">DEMO / ACADEMIC SAMPLE</small>}<small>{selected.from} → {selected.to}</small></div><div><strong>{passengers} passenger{passengers === 1 ? "" : "s"}</strong></div><div><strong>{formatPrice(selected.price * passengers)}</strong></div></div>}
         <form onSubmit={createBooking}>
           <label className="formLabel">Passenger full name<input required maxLength="120" value={passengerName} onChange={(event) => setPassengerName(event.target.value)} placeholder="Enter passenger name" /></label>
           <label className="formLabel">Passenger email<input required type="email" value={passengerEmail} onChange={(event) => setPassengerEmail(event.target.value)} placeholder="Enter passenger email" /></label>
@@ -782,13 +854,13 @@ export default function App() {
       </main>}
 
       {page === "Confirmation" && activeBooking && <main className="innerPage confirmation"><div className="successIcon">✓</div><span className="sectionTag">BOOKING SAVED</span><h1>Your journey is reserved</h1><p>Booking reference: <strong>{activeBooking.bookingId}</strong> · Status: {activeBooking.status}</p>
-        <div className="tripCard"><div><strong>{activeBooking.company}</strong><small>{activeBooking.from} → {activeBooking.to}</small></div><div><strong>{activeBooking.passengers} passenger{activeBooking.passengers === 1 ? "" : "s"}</strong><small>{activeBooking.date}</small></div><div><strong>{formatPrice(activeBooking.price)}</strong><small>Booking total</small></div></div>
+        <div className="tripCard"><div><strong>{activeBooking.company}</strong>{activeBooking.isDemo && <small className="demoSampleLabel">DEMO / ACADEMIC SAMPLE</small>}<small>{activeBooking.from} → {activeBooking.to}</small></div><div><strong>{activeBooking.passengers} passenger{activeBooking.passengers === 1 ? "" : "s"}</strong><small>{activeBooking.date}</small></div><div><strong>{formatPrice(activeBooking.price)}</strong><small>Booking total</small></div></div>
         <div className="sandboxPanel"><span className="sectionTag">TEST ONLY</span><p>This simulates a payment result. It does not contact a payment provider or move money.</p>{lastPayment && <strong>Sandbox payment: {lastPayment.status}</strong>}{activeBooking.paymentStatus === "test_succeeded" ? <p>Sandbox payment status: {activeBooking.paymentStatus}</p> : <><label className="formLabel">Sandbox outcome<select value={paymentOutcome} onChange={(event) => setPaymentOutcome(event.target.value)}><option value="approved">Test approved</option><option value="declined">Test declined</option></select></label><button className="secondaryBtn" disabled={loading} onClick={runSandboxPayment}>Run sandbox payment</button></>}</div>
         <button className="signup" onClick={() => go("My Bookings")}>View my bookings</button>
       </main>}
 
       {page === "My Bookings" && <main className="innerPage"><span className="sectionTag">YOUR TRAVEL</span><h1>My Bookings</h1>
-        {!authUser ? <div className="empty"><h3>Sign in to view your bookings</h3><button className="signup" onClick={() => { setAuthMode("Login"); go("Login"); }}>Log in</button></div> : bookings.length === 0 ? <div className="empty"><h3>No bookings yet</h3><p>Your saved bookings will appear here.</p><button className="signup" onClick={() => go("Home")}>Find a journey</button></div> : bookings.map((booking) => <div className="tripCard" key={booking.id}><div><strong>{booking.company}</strong><small>{booking.from} → {booking.to}</small></div><div><strong>{booking.passengers} passenger{booking.passengers === 1 ? "" : "s"}</strong><small>{booking.date}</small></div><div><strong>{formatPrice(booking.price)}</strong><small>{booking.bookingId}</small></div><div><strong className={`bookingStatus ${booking.status}`}>{booking.status}</strong><small>Payment status: {booking.paymentStatus || "unpaid"}</small></div>{booking.status === "confirmed" && <button className="textButton" disabled={loading} onClick={() => cancelBooking(booking)}>Cancel booking</button>}</div>)}
+        {!authUser ? <div className="empty"><h3>Sign in to view your bookings</h3><button className="signup" onClick={() => { setAuthMode("Login"); go("Login"); }}>Log in</button></div> : bookings.length === 0 ? <div className="empty"><h3>No bookings yet</h3><p>Your saved bookings will appear here.</p><button className="signup" onClick={() => go("Home")}>Find a journey</button></div> : bookings.map((booking) => <div className="tripCard" key={booking.id}><div><strong>{booking.company}</strong>{booking.isDemo && <small className="demoSampleLabel">DEMO / ACADEMIC SAMPLE</small>}<small>{booking.from} → {booking.to}</small></div><div><strong>{booking.passengers} passenger{booking.passengers === 1 ? "" : "s"}</strong><small>{booking.date}</small></div><div><strong>{formatPrice(booking.price)}</strong><small>{booking.bookingId}</small></div><div><strong className={`bookingStatus ${booking.status}`}>{booking.status}</strong><small>Payment status: {booking.paymentStatus || "unpaid"}</small></div>{booking.status === "confirmed" && <button className="textButton" disabled={loading} onClick={() => cancelBooking(booking)}>Cancel booking</button>}</div>)}
       </main>}
 
       {(page === "Login" || page === "Register") && <main className="innerPage authPage"><span className="sectionTag">WELCOME TO TRAVELEASE</span><h1>{authMode === "Login" ? "Welcome back" : "Create your account"}</h1><p className="muted">Access your journeys and manage your travel.</p>
@@ -806,7 +878,7 @@ export default function App() {
         <h2>Change password</h2><form onSubmit={changePassword}><label className="formLabel">Current password<input required type="password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} /></label><label className="formLabel">New password<input required minLength="8" maxLength="72" type="password" value={newPassword} onChange={(event) => setNewPassword(event.target.value)} /></label><button className="secondaryBtn" disabled={loading}>Change password</button></form>
       </main>}
 
-      {["Operator Dashboard", "Admin Dashboard", "Journey Management", "Booking Management", "User Management"].includes(page) && <Suspense fallback={<main className="innerPage muted" role="status" aria-live="polite">Loading management tools…</main>}>
+      {["Operator Dashboard", "Admin Dashboard", "Journey Management", "Booking Management", "User Management", "Operator Management"].includes(page) && <Suspense fallback={<main className="innerPage muted" role="status" aria-live="polite">Loading management tools…</main>}>
         <ManagementPage
           page={page} authUser={authUser} dashboard={dashboard} managedJourneys={managedJourneys}
           bookings={bookings} users={users} formatPrice={formatPrice} go={go} setAuthMode={setAuthMode}
@@ -815,8 +887,10 @@ export default function App() {
           newFrom={newFrom} setNewFrom={setNewFrom} newTo={newTo} setNewTo={setNewTo}
           newDeparture={newDeparture} setNewDeparture={setNewDeparture} newArrival={newArrival}
           setNewArrival={setNewArrival} newPrice={newPrice} setNewPrice={setNewPrice}
-          newSeats={newSeats} setNewSeats={setNewSeats} changeJourneyStatus={changeJourneyStatus}
-          deleteJourney={deleteJourney} cancelBooking={cancelBooking} updateUserRole={updateUserRole}
+          newSeats={newSeats} setNewSeats={setNewSeats} newAvailableSeats={newAvailableSeats}
+          setNewAvailableSeats={setNewAvailableSeats} changeJourneyStatus={changeJourneyStatus}
+          updateJourney={updateJourney} assignJourney={assignJourney} createOperator={createOperator} deleteJourney={deleteJourney}
+          cancelBooking={cancelBooking} updateUserRole={updateUserRole}
           deleteUser={deleteUser}
         />
       </Suspense>}

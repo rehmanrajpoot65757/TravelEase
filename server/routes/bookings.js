@@ -217,6 +217,7 @@ router.post("/", authorize("customer"), async (req, res, next) => {
         passengerName: passengerName.trim(),
         email,
         company: journey.company,
+        journeyIsDemo: journey.isDemo === true,
         transportType: journey.transportType,
         from: journey.origin,
         to: journey.destination,

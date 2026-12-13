@@ -45,6 +45,7 @@ const bookingSchema = new mongoose.Schema(
       maxlength: [254, "Email cannot exceed 254 characters"]
     },
     company: { type: String, required: true, trim: true },
+    journeyIsDemo: { type: Boolean, default: false, immutable: true },
     transportType: { type: String, enum: ["Bus", "Train", "Flight"], required: true },
     from: { type: String, required: true, trim: true },
     to: { type: String, required: true, trim: true },

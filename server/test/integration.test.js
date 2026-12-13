@@ -191,7 +191,10 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
   let admin;
   let operator;
   let otherOperator;
+  let createdOperator;
   let journeyId;
+  let demoJourneyId;
+  let duplicateGuardJourneyId;
   let disposableJourneyId;
   let adminJourneyId;
   let otherOperatorJourneyId;
@@ -311,8 +314,42 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
       }
       result = await send("/api/admin/dashboard", { token: adminToken });
       assert.equal(result.response.status, 200);
+      assert.equal(result.payload.totals.operators, await User.countDocuments({ role: "operator" }));
       result = await send("/api/users", { token: adminToken });
       assert.equal(result.response.status, 200);
+      result = await send("/api/users?role=operator&q=Integration&page=1&limit=10", { token: adminToken });
+      assert.equal(result.response.status, 200);
+      assert.equal(result.payload.users.every((user) => user.role === "operator"), true);
+      result = await send(`/api/users/${otherCustomer.id}/role`, { method: "PATCH", token: operatorToken, body: { role: "operator" } });
+      assert.equal(result.response.status, 403, "operators cannot change account roles");
+      result = await send(`/api/users/${otherCustomer.id}/role`, { method: "PATCH", token: adminToken, body: { role: "operator" } });
+      assert.equal(result.response.status, 200, "admins can promote an existing customer to operator");
+      assert.equal(result.payload.user.role, "operator");
+      result = await send(`/api/users/${otherCustomer.id}/role`, { method: "PATCH", token: adminToken, body: { role: "customer" } });
+      assert.equal(result.response.status, 200, "admins can restore the customer role");
+      result = await send("/api/users/operators", { method: "POST", body: {
+        fullName: "Unauthenticated Operator", email: `unauthenticated-${suffix}@example.test`, password: "operator-test-password-123"
+      } });
+      assert.equal(result.response.status, 401, "operator account creation requires authentication");
+      result = await send("/api/users/operators", { method: "POST", token: customerToken, body: {
+        fullName: "Customer Operator", email: `customer-operator-${suffix}@example.test`, password: "operator-test-password-123"
+      } });
+      assert.equal(result.response.status, 403, "customers cannot create operator accounts");
+      result = await send("/api/users/operators", { method: "POST", token: operatorToken, body: {
+        fullName: "Unauthorized Operator", email: `unauthorized-${suffix}@example.test`, password: "operator-test-password-123"
+      } });
+      assert.equal(result.response.status, 403, "operators cannot create operator accounts");
+      result = await send("/api/users/operators", { method: "POST", token: adminToken, body: {
+        fullName: "Created Integration Operator", email: `created-operator-${suffix}@example.test`, password: "operator-test-password-123"
+      } });
+      assert.equal(result.response.status, 201, "admins can create operator accounts");
+      assert.equal(result.payload.user.role, "operator");
+      assert.equal(Object.hasOwn(result.payload.user, "password"), false, "operator creation must never return the password");
+      createdOperator = result.payload.user._id;
+      result = await send("/api/users/operators", { method: "POST", token: adminToken, body: {
+        fullName: "Privilege Escalation", email: `invalid-role-${suffix}@example.test`, password: "operator-test-password-123", role: "admin"
+      } });
+      assert.equal(result.response.status, 400, "operator creation cannot accept a privileged role field");
 
       otherOperator = await User.create({
         fullName: "Integration Other Operator",
@@ -331,6 +368,26 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
       assert.equal(result.response.status, 201, JSON.stringify(result.payload));
       journeyId = result.payload.journey._id;
       assert.equal(result.payload.journey.operator, operator.id);
+      assert.equal(result.payload.journey.isDemo, false, "normal Admin and Operator journey creation cannot label records as demos");
+      assert.equal(Object.hasOwn(result.payload.journey, "deduplicationKey"), false, "internal duplicate guard keys are not returned by the API");
+      const demoJourney = await Journey.create({
+        ...journeyData({ company: "Faisal Movers (DEMO)", origin: "Multan", destination: "Lahore", transportType: "Bus", availableSeats: 5 }),
+        operator: null,
+        isDemo: true,
+        demoKey: `academic-demo-integration-${suffix}`
+      });
+      demoJourneyId = demoJourney.id;
+      result = await send(`/api/journeys/${demoJourneyId}`);
+      assert.equal(result.response.status, 200);
+      assert.equal(result.payload.isDemo, true, "public journey details expose the academic sample marker");
+      assert.equal(Object.hasOwn(result.payload, "demoKey"), false, "seed identity keys are never exposed");
+      assert.equal(Object.hasOwn(result.payload, "deduplicationKey"), false, "deduplication keys are never exposed");
+      result = await send("/api/journeys?origin=Multan&destination=Lahore&transportType=Bus");
+      assert.ok(result.payload.some((item) => item._id === demoJourneyId && item.isDemo === true), "customer search returns clearly marked demo journeys");
+      result = await send("/api/journeys", { method: "POST", token: operatorToken, body: journeyData({
+        company: " INTEGRATION TRANSIT ", origin: "lahore", destination: "ISLAMABAD", ticketPrice: 1900, totalSeats: 8
+      }) });
+      assert.equal(result.response.status, 409, "the same company, route and departure must not be listed twice");
 
       result = await send("/api/journeys", { method: "POST", token: operatorToken, body: { company: "Missing Fields Transit" } });
       assert.equal(result.response.status, 400, "journey creation must reject missing required fields");
@@ -340,6 +397,20 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
       assert.equal(result.response.status, 400, "journey creation must reject identical origin and destination");
       result = await send("/api/journeys", { method: "POST", token: operatorToken, body: journeyData({ totalSeats: 0 }) });
       assert.equal(result.response.status, 400, "journey creation must reject invalid seat counts");
+      result = await send("/api/journeys", { method: "POST", token: operatorToken, body: journeyData({ totalSeats: 5, availableSeats: 6 }) });
+      assert.equal(result.response.status, 400, "available seats cannot exceed total seats");
+      result = await send("/api/journeys", { method: "POST", token: operatorToken, body: journeyData({ ticketPrice: 0 }) });
+      assert.equal(result.response.status, 400, "journey creation must reject zero fares");
+      result = await send("/api/journeys", { method: "POST", token: operatorToken, body: journeyData({ ticketPrice: -1 }) });
+      assert.equal(result.response.status, 400, "journey creation must reject negative fares");
+      const duplicateRaceBody = journeyData({ company: "Duplicate Race Transit", origin: "Sialkot" });
+      const duplicateRaceAttempts = await Promise.all([
+        send("/api/journeys", { method: "POST", token: operatorToken, body: duplicateRaceBody }),
+        send("/api/journeys", { method: "POST", token: operatorToken, body: duplicateRaceBody })
+      ]);
+      assert.deepEqual(duplicateRaceAttempts.map((attempt) => attempt.response.status).sort(), [201, 409],
+        "the database uniqueness guard must prevent concurrent duplicate journey creation");
+      duplicateGuardJourneyId = duplicateRaceAttempts.find((attempt) => attempt.response.status === 201).payload.journey._id;
 
       result = await send(`/api/journeys/${journeyId}`, { method: "PUT", token: operatorToken, body: {} });
       assert.equal(result.response.status, 400, "journey updates must reject empty bodies");
@@ -369,7 +440,8 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
 
       result = await send("/api/journeys/manage", { token: operatorToken });
       assert.equal(result.response.status, 200);
-      assert.deepEqual(result.payload.map((journey) => journey._id), [journeyId], "operators should see only assigned journeys");
+      assert.deepEqual(result.payload.map((journey) => journey._id).sort(), [journeyId, duplicateGuardJourneyId].sort(),
+        "operators should see only their assigned journeys, including the duplicate-guard fixture");
       result = await send("/api/journeys/manage", { token: otherOperatorToken });
       assert.deepEqual(result.payload, [], "other operators must not see unassigned journeys");
       result = await send("/api/journeys/manage", { token: adminToken });
@@ -415,17 +487,56 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
       assert.equal(result.response.status, 201);
       adminJourneyId = result.payload.journey._id;
       assert.equal(result.payload.journey.operator, null, "admin-created journeys should not be assigned to an operator");
-      result = await send(`/api/journeys/${adminJourneyId}`, { method: "PUT", token: adminToken, body: { ticketPrice: 2300 } });
+      result = await send(`/api/journeys/${adminJourneyId}`, { method: "PUT", token: adminToken, body: {
+        company: "Managed by Admin Transit", transportType: "Train", origin: "Peshawar", destination: "Quetta",
+        departureDateTime: futureDeparture.toISOString(), arrivalDateTime: futureArrival.toISOString(), ticketPrice: 2300, totalSeats: 8
+      } });
       assert.equal(result.response.status, 200, "admins may update unassigned journeys");
+      assert.equal(result.payload.journey.company, "Managed by Admin Transit");
+      assert.equal(result.payload.journey.transportType, "Train");
+      result = await send(`/api/journeys/${adminJourneyId}/operator`, { method: "PATCH", token: operatorToken, body: { operatorId: operator.id } });
+      assert.equal(result.response.status, 403, "operators cannot assign journeys");
+      result = await send(`/api/journeys/${adminJourneyId}/operator`, { method: "PATCH", token: customerToken, body: { operatorId: operator.id } });
+      assert.equal(result.response.status, 403, "customers cannot assign journeys");
+      result = await send(`/api/journeys/${adminJourneyId}/operator`, { method: "PATCH", body: { operatorId: operator.id } });
+      assert.equal(result.response.status, 401, "journey assignment requires authentication");
+      result = await send(`/api/journeys/${adminJourneyId}/operator`, { method: "PATCH", token: adminToken, body: { operatorId: customer.id } });
+      assert.equal(result.response.status, 400, "only operator accounts may receive journey assignments");
+      result = await send(`/api/journeys/${adminJourneyId}/operator`, { method: "PATCH", token: adminToken, body: { operatorId: operator.id } });
+      assert.equal(result.response.status, 200, "admins can assign an unassigned journey");
+      assert.equal(String(result.payload.journey.operator._id), operator.id);
+      result = await send("/api/journeys/manage", { token: operatorToken });
+      assert.ok(result.payload.some((item) => item._id === adminJourneyId), "the assigned operator can manage the journey");
+      result = await send("/api/journeys/manage", { token: otherOperatorToken });
+      assert.equal(result.payload.some((item) => item._id === adminJourneyId), false, "other operators cannot view assigned journeys");
+      result = await send(`/api/journeys/${adminJourneyId}/operator`, { method: "PATCH", token: adminToken, body: { operatorId: null } });
+      assert.equal(result.response.status, 200, "admins can unassign journeys without booking history");
       result = await send(`/api/journeys/${adminJourneyId}`, { method: "DELETE", token: adminToken });
       assert.equal(result.response.status, 200, "admins may delete unassigned journeys");
       adminJourneyId = null;
 
-      result = await send("/api/journeys", { method: "POST", token: operatorToken, body: journeyData({ origin: "Karachi" }) });
+      const boundaryDeparture = new Date(futureDeparture);
+      boundaryDeparture.setUTCHours(21, 15, 0, 0);
+      const boundaryArrival = new Date(boundaryDeparture.getTime() + 2 * 60 * 60 * 1000);
+      const boundaryDateParts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+        timeZone: "Asia/Karachi", year: "numeric", month: "2-digit", day: "2-digit"
+      }).formatToParts(boundaryDeparture).map((part) => [part.type, part.value]));
+      const pakistanTravelDate = `${boundaryDateParts.year}-${boundaryDateParts.month}-${boundaryDateParts.day}`;
+      result = await send("/api/journeys", { method: "POST", token: operatorToken, body: journeyData({
+        company: "Boundary Date Rail", transportType: "Train", origin: "Karachi", destination: "Lahore",
+        departureDateTime: boundaryDeparture.toISOString(), arrivalDateTime: boundaryArrival.toISOString(),
+        totalSeats: 20, availableSeats: 17
+      }) });
       assert.equal(result.response.status, 201);
       disposableJourneyId = result.payload.journey._id;
+      assert.equal(result.payload.journey.availableSeats, 17, "the supplied starting seat inventory should be persisted");
+      result = await send(`/api/journeys?origin=karachi&destination=lahore&transportType=Train&travelDate=${pakistanTravelDate}&status=scheduled`);
+      assert.ok(result.payload.some((item) => item._id === disposableJourneyId), "date search uses the Pakistan travel calendar date");
+      result = await send(`/api/journeys?origin=karachi&destination=lahore&transportType=Train&travelDate=${futureDeparture.toISOString().slice(0, 10)}&status=scheduled`);
+      assert.equal(result.payload.some((item) => item._id === disposableJourneyId), false, "UTC previous-day filters do not misclassify the journey");
       result = await send(`/api/journeys/${disposableJourneyId}`, { method: "GET" });
       assert.equal(result.response.status, 200, "journey details should be publicly viewable");
+      assert.equal(Object.hasOwn(result.payload, "deduplicationKey"), false, "internal duplicate keys are not exposed by the API");
       result = await send(`/api/journeys/${disposableJourneyId}`, { method: "DELETE", token: operatorToken });
       assert.equal(result.response.status, 200);
 
@@ -525,6 +636,16 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
       for (const watch of availabilityWatches) watch.stop();
       const bookingId = firstAttempt.payload.booking._id;
       assert.equal(firstAttempt.payload.booking.paymentStatus, "unpaid");
+      result = await send("/api/bookings", { token: operatorToken });
+      assert.ok(result.payload.some((item) => item._id === bookingId), "the journey's operator can view its customer booking");
+      result = await send("/api/bookings", { token: otherOperatorToken });
+      assert.equal(result.payload.some((item) => item._id === bookingId), false, "other operators cannot list this journey's booking");
+      result = await send(`/api/bookings/${bookingId}`, { token: otherOperatorToken });
+      assert.equal(result.response.status, 403, "other operators cannot open this journey's booking");
+      result = await send(`/api/journeys/${journeyId}/operator`, { method: "PATCH", token: operatorToken, body: { operatorId: otherOperator.id } });
+      assert.equal(result.response.status, 403, "operators cannot reassign a journey with bookings");
+      result = await send(`/api/journeys/${journeyId}/operator`, { method: "PATCH", token: adminToken, body: { operatorId: otherOperator.id } });
+      assert.equal(result.response.status, 409, "journeys with booking history cannot be moved to another operator");
 
       journey = await Journey.findById(journeyId);
       assert.equal(journey.availableSeats, 3, "the repeated request must reserve inventory only once");
@@ -669,13 +790,14 @@ test("database-backed TravelEase API workflows", { skip: !testMongoUri }, async 
     if (customer) {
       await Payment.deleteMany({ customer: customer._id });
       await Booking.deleteMany({ customer: customer._id });
-      await Journey.deleteMany({ _id: { $in: [journeyId, disposableJourneyId, adminJourneyId, otherOperatorJourneyId].filter(Boolean) } });
+      await Journey.deleteMany({ _id: { $in: [journeyId, demoJourneyId, duplicateGuardJourneyId, disposableJourneyId, adminJourneyId, otherOperatorJourneyId].filter(Boolean) } });
       await User.deleteOne({ _id: customer._id });
     }
     if (otherCustomer) await User.deleteOne({ _id: otherCustomer._id });
     if (admin) await User.deleteOne({ _id: admin._id });
     if (operator) await User.deleteOne({ _id: operator._id });
     if (otherOperator) await User.deleteOne({ _id: otherOperator._id });
+    if (createdOperator) await User.deleteOne({ _id: createdOperator });
     for (const socket of socketClients) socket.disconnect();
     for (const socket of sockets) socket.close();
     await new Promise((resolve) => io.close(resolve));
