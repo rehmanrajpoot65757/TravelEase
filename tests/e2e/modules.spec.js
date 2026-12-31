@@ -6,7 +6,7 @@ import { expect, test } from "@playwright/test";
 
 test.use({ trace: "off" });
 
-const backendURL = "http://127.0.0.1:5000";
+const backendURL = process.env.PLAYWRIGHT_BACKEND_URL || "http://127.0.0.1:5000";
 const testMongoUri = "mongodb://127.0.0.1:63841/travelease_test?replicaSet=rs0";
 const requireServer = createRequire(path.resolve("server/package.json"));
 const mongoose = requireServer("mongoose");
@@ -47,26 +47,22 @@ async function login(page, account) {
 }
 
 async function pageApi(page, path, method = "GET", body, key) {
-  return page.evaluate(async ({ path, method, body, key }) => {
+  return page.evaluate(async ({ apiBaseUrl, path, method, body, key }) => {
     const token = sessionStorage.getItem("travelease_token");
     const headers = { Authorization: `Bearer ${token}` };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (key) headers["Idempotency-Key"] = key;
-    const response = await fetch(`http://localhost:5000/api${path}`, {
+    const response = await fetch(`${apiBaseUrl}${path}`, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body)
     });
     return { status: response.status, body: await response.json() };
-  }, { path, method, body, key });
+  }, { apiBaseUrl: `${backendURL}/api`, path, method, body, key });
 }
 
 test.beforeEach(async ({ page }) => {
-  await page.route("http://localhost:5000/api/**", (route) => {
-    const apiURL = new URL(route.request().url());
-    apiURL.hostname = "127.0.0.1";
-    return route.continue({ url: apiURL.toString() });
-  });
+  await page.route(`${backendURL}/api/**`, (route) => route.continue());
 });
 
 test.beforeAll(async () => {
@@ -103,7 +99,12 @@ test("journeys, bookings, sandbox payments, customer data, and role dashboards",
     await login(page, accounts.admin);
     await page.goto("/?page=admin");
     await expect(page.getByRole("heading", { name: "Admin Dashboard" })).toBeVisible();
-    await expect(page.getByText("Registered Users")).toBeVisible();
+    const adminDashboard = await pageApi(page, "/admin/dashboard");
+    expect(adminDashboard.status).toBe(200);
+    const usersMetric = page.locator(".managementMetric").filter({ hasText: "All registered accounts" });
+    await expect(usersMetric).toBeVisible();
+    await expect(usersMetric.locator("small")).toHaveText("Users");
+    await expect(usersMetric.locator("strong")).toHaveText(String(adminDashboard.body.totals.users));
     await page.screenshot({ path: await evidence("admin-dashboard.png"), fullPage: true });
 
     await page.goto("/?page=user-management");

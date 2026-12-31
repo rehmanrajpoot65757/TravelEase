@@ -1,3 +1,5 @@
+@font-face{font-family:'DM Sans';font-style:normal;font-weight:400 800;font-display:swap;src:url('/fonts/dm-sans-latin-468d56b6b25b.woff2') format('woff2')}
+@font-face{font-family:'Plus Jakarta Sans';font-style:normal;font-weight:500 800;font-display:swap;src:url('/fonts/plus-jakarta-sans-latin-cd8db90cd950.woff2') format('woff2')}
 :root{font-family:'DM Sans',sans-serif;color:#173247;background:#fff;font-synthesis:none;text-rendering:optimizeLegibility}
 *{box-sizing:border-box;margin:0;padding:0}
 html{scroll-behavior:smooth}
@@ -33,7 +35,8 @@ a{text-decoration:none;color:inherit}
 .heroStats strong{font-size:22px;color:#102e45}
 .heroStats small{font-size:10px;color:#596a78}
 .heroImage{height:430px;position:relative}
-.heroImage>img{height:100%;width:100%;object-fit:cover;border-radius:20px;box-shadow:0 18px 45px #193c4d1c}
+.heroImage>picture{display:block;height:100%;width:100%}
+.heroImage img{height:100%;width:100%;object-fit:cover;border-radius:20px;box-shadow:0 18px 45px #193c4d1c}
 .imageBadge{position:absolute;left:-25px;bottom:28px;background:white;padding:16px 19px;border-radius:12px;box-shadow:0 10px 35px #193c4d20;display:flex;gap:13px;align-items:center;color:#086f5d;font-size:24px}
 .imageBadge div{display:flex;flex-direction:column;gap:5px;color:#173247}
 .imageBadge strong{font-size:12px}.imageBadge small{font-size:10px;color:#596a78}

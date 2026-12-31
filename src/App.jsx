@@ -12,6 +12,13 @@ const destinationImages = [
   "https://images.unsplash.com/photo-1570168007204-dfb528c6958f"
 ];
 const heroImage = "https://images.unsplash.com/photo-1464822759023-fed622ff2c3b";
+const heroAvifImages = {
+  480: "/images/travel-hero-480-59d6e0adb770.avif",
+  768: "/images/travel-hero-768-68a137d32b71.avif",
+  1100: "/images/travel-hero-1100-8e8ac0121c2f.avif",
+  1440: "/images/travel-hero-1440-21e16e771796.avif"
+};
+const heroAvifImage = (width) => heroAvifImages[width] || heroAvifImages[1100];
 const productionUrl = "https://travelease-lac.vercel.app/";
 
 const pageMetadata = {
@@ -82,7 +89,7 @@ const pageMetadata = {
 };
 
 function optimizedImageUrl(image, width) {
-  return `${image}?auto=format&fit=max&w=${width}&q=80`;
+  return `${image}?auto=format&fit=max&w=${width}&q=65`;
 }
 
 function pageFromLocation() {
@@ -831,7 +838,7 @@ export default function App() {
             <div className="heroButtons"><button className="primaryBtn" onClick={() => searchJourneys()}>Explore journeys →</button><a className="secondaryBtn" href="#destinations">Discover places</a></div>
             <div className="heroStats"><div><strong>3+</strong><small>Transport options</small></div><div><strong>Easy</strong><small>Booking experience</small></div><div><strong>24/7</strong><small>Access anywhere</small></div></div>
           </div>
-          <div className="heroImage"><img src={optimizedImageUrl(heroImage, 1100)} srcSet={[480, 768, 1100, 1440].map((width) => `${optimizedImageUrl(heroImage, width)} ${width}w`).join(", ")} sizes="(max-width: 620px) 90vw, (max-width: 900px) 45vw, 43vw" fetchPriority="high" decoding="async" alt="Mountain travel destination"/><div className="imageBadge">✦ <div><strong>Find your next adventure</strong><small>Every journey starts somewhere.</small></div></div></div>
+          <div className="heroImage"><picture><source type="image/avif" srcSet={[480, 768, 1100, 1440].map((width) => heroAvifImage(width) + " " + width + "w").join(", ")} sizes="(max-width: 620px) 90vw, (max-width: 900px) 45vw, 43vw"/><img src={optimizedImageUrl(heroImage, 1100)} srcSet={[480, 768, 1100, 1440].map((width) => `${optimizedImageUrl(heroImage, width)} ${width}w`).join(", ")} sizes="(max-width: 620px) 90vw, (max-width: 900px) 45vw, 43vw" fetchPriority="high" decoding="async" alt="Mountain travel destination"/></picture><div className="imageBadge">✦ <div><strong>Find your next adventure</strong><small>Every journey starts somewhere.</small></div></div></div>
         </section>
         <section className="searchSection">
           <div className="searchHeading"><div><span className="sectionTag">PLAN YOUR TRIP</span><h2>Where would you like to go?</h2></div></div>
